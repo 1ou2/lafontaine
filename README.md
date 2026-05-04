@@ -50,100 +50,145 @@ stylistiques de l'œuvre de La Fontaine :
 
 ---
 
-## Architecture cible
+## Architecture
 
-Le modèle sera un **Transformer decoder-only** de type LLaMA, avec les améliorations
-modernes standard (RoPE, RMSNorm, SwiGLU, Grouped Query Attention).
+Le modèle est un **Transformer decoder-only** de type LLaMA, totalisant **554 millions
+de paramètres**.
 
-La taille cible est de l'ordre de **500 millions de paramètres** — suffisamment grand
-pour capturer la richesse stylistique du français classique, suffisamment petit pour
-être entraîné par une seule personne sur un budget raisonnable.
+| Paramètre | Valeur |
+|-----------|--------|
+| `d_model` | 1024 |
+| `n_layers` | 32 |
+| `n_heads` | 8 |
+| `n_kv_heads` | 2 (GQA ratio 4:1) |
+| `head_dim` | 128 |
+| `d_ff` | 4096 (SwiGLU) |
+| `vocab_size` | 32 768 |
+| `max_seq_len` | 2048 |
 
-Un **tokenizer BPE** sera entraîné spécifiquement sur du texte français, avec des tokens
-spéciaux dédiés à la structure des fables (titre, corps, morale).
+Caractéristiques principales :
+
+- **Grouped Query Attention (GQA)** — 8 têtes Q, 2 têtes K/V partagées (ratio 4:1).
+  Réduit la mémoire du KV-cache à l'inférence sans dégradation de qualité.
+- **RoPE** (θ = 10 000) — encodage positionnel rotatif, bonne extrapolation aux
+  longueurs non vues et capture naturelle du rythme des vers.
+- **RMSNorm** (pré-normalisation) — plus rapide que LayerNorm, stabilise
+  l'entraînement des transformers profonds.
+- **SwiGLU MLP** — surpasse ReLU/GELU à budget de paramètres équivalent.
+- **Pas de biais** — simplifie le modèle sans impact sur la performance.
+- **Embeddings non liés** — la tête de sortie se spécialise indépendamment
+  de la matrice d'embedding d'entrée.
+
+Toutes les dimensions sont des puissances de 2 pour un usage optimal des tensor cores.
+
+### Tokenizer
+
+| Paramètre | Valeur |
+|-----------|--------|
+| Algorithme | BPE (Byte-Pair Encoding) |
+| Vocabulaire | 32 768 tokens |
+| Normalisation | NFC unicode |
+| Pré-tokenisation | Regex (style GPT-4) |
+| Décodeur | ByteFallback |
+| Tokens spéciaux | `<\|bos\|>`, `<\|eos\|>`, `<\|pad\|>`, `<\|titre\|>`, `<\|intention\|>`, `<\|fable\|>`, `<\|morale\|>` |
 
 ---
 
 ## Données d'entraînement
 
-L'entraînement est divisé en trois stages progressifs, chacun avec un objectif précis.
-La spécification complète des données est disponible dans [DATASET.md](DATASET.md).
+L'entraînement est divisé en trois stages progressifs :
+
+| Stage | Objectif | Tokens | Sources |
+|-------|----------|--------|---------|
+| **1** — Pré-entraînement | Français général | ~4.5B | FineWeb2 FR, Gutenberg FR |
+| **2** — Continued pre-training | Français littéraire classique | ~1B | Gutenberg FR, Wikisource FR |
+| **3** — Fine-tuning | Génération de fables | ~2M | La Fontaine, Florian, Houdar de La Motte, Coupey, Lachambeaudie, Viennet, Le Bailly + synthétiques |
 
 ### Stage 1 — Pré-entraînement général
 
-L'objectif de ce stage est d'apprendre au modèle le français dans toute sa généralité :
-grammaire, vocabulaire, syntaxe, structures de phrases.
+Apprend au modèle le français dans toute sa généralité : grammaire, vocabulaire,
+syntaxe, structures de phrases.
 
-Les données sont issues de sources web filtrées et de haute qualité :
+| Source | Documents | Tokens (est.) | Licence |
+|--------|-----------|---------------|---------|
+| FineWeb2 FR | 20M | ~4B | ODC-BY |
+| Gutenberg FR | ~3K livres | ~500M | Domaine public |
 
-- **FineWeb2 (sous-ensemble français)** — corpus web filtré et dédupliqué,
-  produit par HuggingFace. Source principale du pré-entraînement.
-- **Project Gutenberg (français)** — littérature française du domaine public.
-  Apporte une dimension littéraire absente des corpus web.
-- **Wikisource FR** — textes classiques numérisés sous licence ouverte.
-  Contient directement les œuvres de La Fontaine, Molière, Racine, et d'autres
-  auteurs du XVIIe et XVIIIe siècle.
-- **Gallica (BnF)** — archives numérisées de la Bibliothèque nationale de France,
-  dans le domaine public.
+Tokenisation parallèle via `encode_batch()` (backend Rust). Les données sont découpées
+en shards binaires de 100M tokens (`uint16`) et séparées en train/val (98%/2%).
 
-### Stage 2 — Continued Pre-training littéraire
+### Stage 2 — Continued pre-training littéraire
 
-L'objectif de ce stage est de faire basculer la distribution du modèle vers le
-français littéraire classique. Il s'agit d'une étape de transition entre le français
-général du Stage 1 et le style très spécifique de La Fontaine du Stage 3.
+Fait basculer la distribution du modèle vers le français littéraire classique.
+Entraîné avec un learning rate réduit (5e-5) depuis le meilleur checkpoint du Stage 1.
 
-Les données sont un sous-ensemble filtré des sources du Stage 1, centré sur :
-
-- La poésie et le théâtre en vers (XVIIe — XIXe siècle)
-- Les auteurs de la période classique française : Molière, Racine, Corneille, Boileau,
-  Perrault, Voltaire, Florian
-- Les fabulistes contemporains ou postérieurs à La Fontaine : Florian, Benserade
+| Source | Tokens (est.) | Licence |
+|--------|---------------|---------|
+| Gutenberg FR | ~600M | Domaine public |
+| Wikisource FR | ~400M | CC BY-SA |
 
 ### Stage 3 — Fine-tuning fables
 
-L'objectif de ce stage est de spécialiser le modèle sur la génération de fables,
-dans le style précis de La Fontaine.
+Spécialise le modèle sur la génération de fables dans le style de La Fontaine.
 
-Les données comprennent :
+Les fables sont téléchargées depuis Wikisource puis annotées par un LLM :
 
-- **Les Fables de La Fontaine** (Livres I à XII) — le corpus cible principal,
-  intégralement dans le domaine public
-- **Les Contes et Nouvelles de La Fontaine** — même auteur, données supplémentaires
-- **Les Fables de Florian** — imitateur direct de La Fontaine, même structure,
-  même époque
-- **Les Fables d'Ésope et de Phèdre** (traductions françaises du domaine public) —
-  référence structurelle du genre
-- **Fables synthétiques** — fables générées par GPT-4 dans le style de La Fontaine,
-  utilisées comme augmentation de données pour compenser la taille limitée du corpus
-  original
+| Source | Fables | Statut |
+|--------|--------|--------|
+| La Fontaine (Livres I–XII) | 241 | ✓ Téléchargées |
+| Viennet | ~200 | ✓ Téléchargées |
+| Houdar de La Motte | 119 | ✓ Téléchargées |
+| Florian (Livres I–V) | 113 | ✓ Téléchargées |
+| Coupey (Livres I–V) | 99 | ✓ Téléchargées |
+| Lachambeaudie (1854 + 1865) | ~440 | Disponibles |
+| Le Bailly | ~70 | ✓ Téléchargées |
+| **Sous-total authentiques** | **~1280** | |
+
+Le corpus est ensuite augmenté par génération synthétique via LLM :
+
+| Méthode | Fables (cible) | Description |
+|---------|---------------|-------------|
+| Réécritures | ~1500 | Même morale, personnages/cadre différents |
+| Synthétiques | ~1000 | Fables entièrement nouvelles sur thèmes variés |
+| **Total cible** | **~3500** | |
+
+Le pipeline de préparation des données du Stage 3 est en trois étapes :
+
+1. **Téléchargement** (`src/prepare_fables.py`) — récupère le texte brut depuis Wikisource
+2. **Génération** (`src/generate_fables.py`) — génère réécritures et fables synthétiques via LLM
+3. **Annotation** (`src/annotate_fables.py`) — extrait la morale et génère une intention
+   thématique via un LLM (API OpenAI-compatible)
+
+Format d'entraînement (JSONL) :
+```json
+{"titre": "Le Corbeau et le Renard", "texte": "Maître Corbeau...", "morale": "Apprenez que...", "intention": "la flatterie et la vanité"}
+```
 
 ---
 
 ## Droits et licences
 
-Toutes les données utilisées dans ce projet sont soit dans le **domaine public**,
-soit sous **licence ouverte** compatible avec un usage d'entraînement.
+Toutes les données utilisées sont soit dans le **domaine public**, soit sous
+**licence ouverte** compatible avec un usage d'entraînement.
 
 | Source | Licence |
 |--------|---------|
 | FineWeb2 | ODC-BY |
 | Project Gutenberg FR | Domaine public |
 | Wikisource FR | CC BY-SA |
-| Gallica BnF | Domaine public |
 | Œuvres de La Fontaine | Domaine public |
 | Œuvres de Florian | Domaine public |
-| Fables synthétiques (GPT-4) | OpenAI ToS |
-
-L'utilisation de GPT-4 pour la génération de données synthétiques est conforme
-aux conditions d'utilisation d'OpenAI en vigueur. Cette pratique est explicitement
-mentionnée ici et sera documentée dans la vidéo YouTube associée.
-
+| Œuvres de Houdar de La Motte | Domaine public |
+| Œuvres de Coupey | Domaine public |
+| Œuvres de Lachambeaudie | Domaine public |
+| Œuvres de Viennet | Domaine public |
+| Œuvres de Le Bailly | Domaine public |
 ---
 
-## Infrastructure d'entraînement
+## Infrastructure
 
-L'entraînement sera réalisé sur **3 GPUs NVIDIA H100** en parallélisme de données
-distribué (DDP). La durée totale d'entraînement est estimée à environ 80 heures.
+L'entraînement est réalisé sur **3 GPUs NVIDIA H100 NVL** (94 Go chacun) en
+parallélisme de données distribué (DDP), avec bf16 mixed precision.
 
 ---
 
@@ -157,19 +202,18 @@ pip install -r requirements.txt
 
 ### 0. Télécharger les données
 
-Télécharge les corpus depuis HuggingFace (FineWeb2 FR en streaming, Gutenberg FR, fables de La Fontaine) :
-
 ```bash
-python3 -u -m src.download_data --output-dir data --fineweb2-docs 20000000
+# Stage 1 : FineWeb2 FR + Gutenberg FR
+python3 -u -m src.download_data --output-dir data --stages 1 --fineweb2-docs 20000000
+
+# Stage 2 : Wikisource FR
+python3 -u -m src.download_data --output-dir data --stages 2
+
+# Stage 3 : Fables depuis Wikisource
+python3 -u -m src.prepare_fables --author all
 ```
 
-Options :
-- `--stages 1,3` : stages à télécharger (le stage 2 réutilise un sous-ensemble filtré du stage 1)
-- `--fineweb2-docs N` : nombre de documents FineWeb2 à télécharger (défaut : 20M)
-
 ### 1. Entraîner le tokenizer
-
-Entraîne un tokenizer BPE sur les corpus téléchargés :
 
 ```bash
 python3 -m src.train_tokenizer \
@@ -178,29 +222,58 @@ python3 -m src.train_tokenizer \
     --output tokenizer
 ```
 
-### 2. Préparer les données de pré-entraînement
-
-Tokenise les fichiers texte en shards binaires optimisés pour le chargement.
-Utilise `encode_batch()` (parallélisme Rust via `tokenizers`) pour un débit élevé.
-Les données sont séparées en train/val avec un ratio configurable :
+### 2. Préparer les données
 
 ```bash
+# Stage 1 — Pré-entraînement (~4.5B tokens)
 python3 -u -m src.prepare_data \
     --input-files data/stage1/*.txt \
     --tokenizer-path tokenizer \
     --output-dir data/pretrain \
     --shard-size 100000000 \
     --val-ratio 0.02
+
+# Stage 2 — Continued pre-training (~1B tokens)
+python3 -u -m src.prepare_data \
+    --input-files data/stage1/gutenberg_fr.txt data/stage2/wikisource_fr.txt \
+    --tokenizer-path tokenizer \
+    --output-dir data/stage2 \
+    --shard-size 100000000 \
+    --val-ratio 0.02
 ```
 
-Les shards de validation sont écrits dans `data/pretrain/val/` et les shards
-d'entraînement dans `data/pretrain/train/`.
+### 3. Augmenter le corpus (Stage 3)
 
-### 3. Lancer l'entraînement
+Génère des variations et des fables synthétiques via un LLM :
 
-Le flag `--gpus` accepte une liste de GPU ids séparés par des virgules (1, 2, 3 ou 4 GPUs).
-L'entraînement utilise DDP (Distributed Data Parallel) avec bf16 mixed precision.
-Le meilleur checkpoint (val_loss) est sauvé dans `checkpoints/best.pt`.
+```bash
+# Réécritures (même morale, personnages différents)
+python3 -u -m src.generate_fables \
+    --mode rewrite --count 1500 \
+    --api-key $OPENAI_API_KEY --model gpt-4o-mini
+
+# Fables entièrement synthétiques
+python3 -u -m src.generate_fables \
+    --mode synthetic --count 1000 \
+    --api-key $OPENAI_API_KEY --model gpt-4o-mini
+
+# Ou les deux d'un coup
+python3 -u -m src.generate_fables \
+    --mode all --count 2500 \
+    --api-key $OPENAI_API_KEY --model gpt-4o-mini
+```
+
+### 4. Annoter les fables (Stage 3)
+
+Ajoute la morale et l'intention à chaque fable via un LLM :
+
+```bash
+python3 -u -m src.annotate_fables \
+    --api-key $OPENAI_API_KEY \
+    --model gpt-4o-mini
+```
+
+### 5. Lancer l'entraînement
 
 ```bash
 # Stage 1 — Pré-entraînement (3 GPUs)
@@ -217,17 +290,24 @@ python3 -u -m src.train \
     --wandb-project fabulist \
     2>&1 | tee logs/train_stage1.log
 
-# Stage 2 — Continued pre-training littéraire
+# Stage 2 — Continued pre-training (depuis best.pt du stage 1)
 python3 -u -m src.train \
     --stage 2 \
-    --data-dir data/literary \
+    --data-dir data/stage2 \
     --gpus 0,2,3 \
-    --resume checkpoints/best.pt
+    --batch-size 8 \
+    --grad-accum 4 \
+    --max-steps 20000 \
+    --lr 5e-5 \
+    --warmup-steps 500 \
+    --resume checkpoints/best.pt \
+    --wandb-project fabulist \
+    2>&1 | tee logs/train_stage2.log
 
-# Stage 3 — Fine-tuning fables (données JSONL)
+# Stage 3 — Fine-tuning fables
 python3 -u -m src.train \
     --stage 3 \
-    --data-dir data/fables \
+    --data-dir data/stage3 \
     --gpus 0 \
     --batch-size 4 \
     --max-steps 5000 \
@@ -235,15 +315,7 @@ python3 -u -m src.train \
     --resume checkpoints/best.pt
 ```
 
-Pour le Stage 3, les données doivent être au format JSONL (`data/fables/fables.jsonl`) :
-
-```json
-{"titre": "Le Corbeau et le Renard", "fable": "Maître Corbeau...", "morale": "Apprenez que...", "intention": "Un corbeau vaniteux..."}
-```
-
-Le champ `intention` est optionnel.
-
-### 4. Générer une fable
+### 6. Générer une fable
 
 ```bash
 # Avec titre seul
@@ -266,26 +338,21 @@ Options de génération : `--temperature`, `--top-k`, `--top-p`, `--max-tokens`.
 
 ## Suivi du projet
 
-Ce projet est documenté publiquement :
-
-- 📺 **YouTube** : la série de vidéos documente chaque étape du projet,
-  des choix d'architecture à l'évaluation finale
-- 🤗 **HuggingFace** : les poids du modèle et les datasets seront publiés
-  à l'issue de l'entraînement
-- 💻 **GitHub** : l'intégralité du code est open source
+- 📺 **YouTube** — série de vidéos documentant chaque étape du projet
+- 🤗 **HuggingFace** — poids du modèle et datasets (publiés à l'issue de l'entraînement)
+- 💻 **GitHub** — intégralité du code en open source
 
 ---
 
 ## Statut
 
-> 🚧 **Ce projet est en cours de développement.**
-> Le code d'entraînement et d'inférence est fonctionnel.
-> Les données et les poids du modèle seront publiés à l'issue de l'entraînement.
+> 🚧 **Projet en cours de développement.**
+> Les stages 1 et 2 sont terminés. Le stage 3 (fine-tuning fables) est en préparation.
 
 ---
 
 ## Licence
 
-Le code de ce projet sera distribué sous licence **Apache 2.0**.
+Code distribué sous licence **Apache 2.0**.
 Les poids du modèle seront distribués sous la même licence.
 Les données d'entraînement restent soumises à leurs licences respectives.

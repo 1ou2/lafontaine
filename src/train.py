@@ -241,13 +241,17 @@ def train(rank: int, world_size: int, train_config: TrainConfig, model_config: M
     if train_config.resume_from:
         ckpt = torch.load(train_config.resume_from, map_location=device, weights_only=False)
         raw_model.load_state_dict(ckpt["model"])
-        optimizer.load_state_dict(ckpt["optimizer"])
-        start_step = ckpt["step"] + 1
-        if is_master:
-            print(f"Resumed from step {start_step}", flush=True)
+        if "optimizer" in ckpt:
+            optimizer.load_state_dict(ckpt["optimizer"])
+            start_step = ckpt["step"] + 1
+            if is_master:
+                print(f"Resumed from step {start_step} (with optimizer state)", flush=True)
+        else:
+            if is_master:
+                print(f"Loaded model weights from {train_config.resume_from} (step {ckpt['step']}, fresh optimizer)", flush=True)
 
     # Training loop
-    output_dir = Path(train_config.output_dir)
+    output_dir = Path(train_config.output_dir) / f"stage{train_config.stage}"
     output_dir.mkdir(parents=True, exist_ok=True)
     logs_dir = Path("logs")
     logs_dir.mkdir(parents=True, exist_ok=True)

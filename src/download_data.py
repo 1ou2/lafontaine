@@ -49,6 +49,32 @@ def download_stage1(output_dir: str, fineweb2_docs: int = 20_000_000):
         print(f"  {gutenberg_path} already exists, skipping.")
 
 
+def download_stage2(output_dir: str):
+    """Download continued pre-training data: Wikisource FR (literary French)."""
+    from datasets import load_dataset
+
+    out = Path(output_dir) / "stage2"
+    out.mkdir(parents=True, exist_ok=True)
+
+    # Wikisource FR
+    print("Downloading Wikisource FR...")
+    wikisource_path = out / "wikisource_fr.txt"
+    if not wikisource_path.exists():
+        ds = load_dataset("manu/wikisource_fr", split="train", streaming=True)
+        count = 0
+        with open(wikisource_path, "w", encoding="utf-8") as f:
+            for example in ds:
+                text = example["text"].strip()
+                if text:
+                    f.write(text + "\n\n")
+                    count += 1
+                if count % 100_000 == 0 and count > 0:
+                    print(f"  Wikisource: {count:,} documents")
+        print(f"  Saved {count:,} documents to {wikisource_path}")
+    else:
+        print(f"  {wikisource_path} already exists, skipping.")
+
+
 def download_stage3(output_dir: str):
     """Download fine-tuning data: La Fontaine fables from Wikisource/Gutenberg."""
     import json
@@ -104,7 +130,7 @@ def main():
     )
     parser.add_argument(
         "--stages", type=str, default="1,3",
-        help="Comma-separated stages to download (1, 3). Stage 2 uses a filtered subset of stage 1.",
+        help="Comma-separated stages to download (1, 2, 3).",
     )
     parser.add_argument(
         "--fineweb2-docs", type=int, default=20_000_000,
@@ -116,6 +142,9 @@ def main():
 
     if 1 in stages:
         download_stage1(args.output_dir, args.fineweb2_docs)
+
+    if 2 in stages:
+        download_stage2(args.output_dir)
 
     if 3 in stages:
         download_stage3(args.output_dir)
