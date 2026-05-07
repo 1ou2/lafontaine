@@ -4,15 +4,25 @@ Two modes:
   - rewrite: Create variations of existing fables (same moral, different characters/setting)
   - synthetic: Generate entirely new fables from random themes
 
+Themes, animals, and settings are extracted dynamically from
+data/stage3/fables_annotated.jsonl instead of static lists.
+
 Output is appended to data/stage3/fables_generated.jsonl.
 
 Usage:
-    python -u -m src.generate_fables --mode rewrite --count 500
-    python -u -m src.generate_fables --mode synthetic --count 500
-    python -u -m src.generate_fables --mode all --count 1000
+    # Local DeepSeek model:
+    python -u -m src.generate_fables --mode rewrite --count 500 \
+        --base-url http://localhost:8000/v1 --model deepseek-ai/DeepSeek-V4-Flash
+    python -u -m src.generate_fables --mode synthetic --count 500 \
+        --base-url http://localhost:8000/v1 --model deepseek-ai/DeepSeek-V4-Flash
+    python -u -m src.generate_fables --mode all --count 1000 \
+        --base-url http://localhost:8000/v1 --model deepseek-ai/DeepSeek-V4-Flash
+
+    # OpenAI API:
+    python -u -m src.generate_fables --mode all --count 1000 --api-key YOUR_KEY
 
 Environment variables:
-    OPENAI_API_KEY — API key (can also use --api-key)
+    OPENAI_API_KEY — API key (optional for local models)
     OPENAI_BASE_URL — Base URL for the API (default: https://api.openai.com/v1)
 """
 
@@ -20,7 +30,8 @@ import argparse
 import json
 import os
 import random
-import time
+import re
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 try:
@@ -29,82 +40,44 @@ except ImportError:
     openai = None
 
 
-INPUT_PATH = Path("data/stage3/fables.jsonl")
+INPUT_PATH = Path("data/stage3/fables_annotated.jsonl")
 OUTPUT_PATH = Path("data/stage3/fables_generated.jsonl")
 
 # ---------------------------------------------------------------------------
-# Themes and characters for synthetic generation
+# Dynamic extraction of themes, animals, and settings from annotated fables
 # ---------------------------------------------------------------------------
 
-THEMES = [
-    "la flatterie conduit à la perte",
-    "l'orgueil précède la chute",
-    "la ruse triomphe de la force",
-    "l'union fait la force",
-    "la prudence vaut mieux que l'audace",
-    "la persévérance mène au succès",
-    "l'apparence est trompeuse",
-    "la liberté vaut mieux que la richesse",
-    "l'ingratitude est le vice des puissants",
-    "la modestie est une vertu",
-    "la gourmandise est un vilain défaut",
-    "la paresse mène à la ruine",
-    "la sagesse vient avec l'expérience",
-    "il ne faut pas juger sur les apparences",
-    "les petits peuvent vaincre les grands",
-    "la jalousie empoisonne l'âme",
-    "la patience est récompensée",
-    "la vanité rend aveugle",
-    "l'amitié sincère est un trésor",
-    "la cupidité est source de malheur",
-    "il faut se méfier des beaux parleurs",
-    "la simplicité est préférable au luxe",
-    "le travail est la clé du bonheur",
-    "la solidarité sauve des dangers",
-    "il ne faut pas convoiter le bien d'autrui",
-    "la vérité finit toujours par triompher",
-    "la colère est mauvaise conseillère",
-    "le savoir est plus précieux que l'or",
-    "la bonté est toujours récompensée",
-    "les promesses faciles sont rarement tenues",
-    "la peur est mauvaise compagne",
-    "l'ambition démesurée conduit au désastre",
-    "la nature a ses raisons que la raison ignore",
-    "la liberté n'a pas de prix",
-    "la jeunesse est imprudente",
-    "la vieillesse apporte la sagesse",
-    "la justice est parfois aveugle",
-    "le mensonge a les jambes courtes",
-    "la générosité appelle la générosité",
-    "il faut savoir se contenter de ce que l'on a",
-    "la cruauté se retourne contre son auteur",
-    "l'entraide est la loi de la nature",
-    "la méchanceté se punit elle-même",
-    "il faut écouter les conseils des sages",
-    "l'expérience vaut mieux que les livres",
-    "la force sans la sagesse est inutile",
-    "les faibles ont besoin de protection",
-    "la confiance aveugle est dangereuse",
-    "le courage n'est pas l'absence de peur",
-    "la douceur vaut mieux que la violence",
+# Pattern to find animals/characters in fable titles and texts
+# Matches "le/la/l'/les/un/une + Capitalized word" typical of fable characters
+_CHAR_PATTERN = re.compile(
+    r"\b((?:le|la|l[''']|les|un|une)\s+[A-ZÀ-ÖØ-Þ][a-zà-öø-ÿ]+)",
+    re.UNICODE,
+)
+
+# Known fable setting keywords to extract from texts
+_SETTING_INDICATORS = [
+    (r"\b(?:dans|en)\s+(?:une?\s+)?(?:forêt|bois)[\w\s]*", "dans une forêt profonde"),
+    (r"\bau\s+bord\s+(?:d[''']un\s+)?(?:ruisseau|rivière|fleuve)", "au bord d'un ruisseau"),
+    (r"\b(?:dans|en)\s+(?:une?\s+)?basse-cour", "dans une basse-cour"),
+    (r"\b(?:sur|dans)\s+(?:un\s+)?chemin", "sur un chemin de campagne"),
+    (r"\b(?:dans|en)\s+(?:un\s+)?jardin", "dans un jardin royal"),
+    (r"\b(?:au\s+pied|sous)\s+(?:d[''']un\s+)?(?:chêne|arbre)", "au pied d'un grand chêne"),
+    (r"\b(?:dans|en)\s+(?:une?\s+)?(?:prairie|pré)", "dans une prairie fleurie"),
+    (r"\b(?:au\s+sommet|sur)\s+(?:d['''])?(?:une?\s+)?montagne", "au sommet d'une montagne"),
+    (r"\b(?:dans|en)\s+(?:un\s+)?village", "dans un village paisible"),
+    (r"\b(?:au\s+bord|près)\s+(?:de\s+)?(?:la\s+)?mer", "au bord de la mer"),
+    (r"\b(?:dans|en)\s+(?:un\s+)?(?:palais|château)", "dans un palais somptueux"),
+    (r"\b(?:sur|au\s+bord)\s+(?:d[''']un\s+|des\s+)?(?:étang|mare)", "sur les rives d'un étang"),
+    (r"\b(?:dans|en)\s+(?:une?\s+)?(?:grotte|caverne)", "dans une grotte obscure"),
+    (r"\b(?:dans|au\s+milieu)\s+(?:d[''']un\s+)?champ", "au milieu d'un champ de blé"),
+    (r"\b(?:dans|en)\s+(?:un\s+)?verger", "dans un verger au printemps"),
+    (r"\b(?:sur|dans)\s+(?:les?\s+)?(?:rives?|berges?)\s+(?:d[''']un\s+)?(?:lac|fleuve)", "sur les rives d'un lac"),
+    (r"\b(?:dans|sur)\s+(?:un\s+)?marais", "dans un marais brumeux"),
+    (r"\b(?:dans|sur)\s+(?:une?\s+)?(?:route|grand\s+chemin)", "sur une grand-route poussiéreuse"),
 ]
 
-ANIMALS = [
-    "le Renard", "le Loup", "l'Agneau", "le Lion", "la Souris",
-    "le Corbeau", "la Cigogne", "le Héron", "l'Âne", "le Cheval",
-    "le Cerf", "la Brebis", "le Serpent", "l'Aigle", "le Hibou",
-    "la Fourmi", "le Grillon", "la Cigale", "le Chat", "le Rat",
-    "la Tortue", "le Lièvre", "le Singe", "l'Ours", "le Coq",
-    "la Poule", "le Paon", "la Belette", "la Grenouille", "le Bœuf",
-    "le Chien", "le Pigeon", "la Colombe", "le Cygne", "le Canard",
-    "le Perroquet", "la Pie", "le Moineau", "l'Hirondelle", "le Rossignol",
-    "la Chèvre", "le Bouc", "le Taureau", "la Vache", "le Mouton",
-    "le Cochon", "le Crocodile", "l'Éléphant", "la Panthère", "le Tigre",
-    "l'Écureuil", "le Hérisson", "la Chouette", "le Faucon", "la Mouche",
-    "l'Abeille", "la Guêpe", "l'Araignée", "le Papillon", "la Chenille",
-]
-
-SETTINGS = [
+# Fallback settings for when extraction yields too few
+_FALLBACK_SETTINGS = [
     "dans une forêt profonde",
     "au bord d'un ruisseau",
     "dans une basse-cour",
@@ -121,6 +94,37 @@ SETTINGS = [
     "au milieu d'un champ de blé",
     "dans un verger au printemps",
 ]
+
+
+def extract_themes_animals_settings(fables: list[dict]) -> tuple[list[str], list[str], list[str]]:
+    """Extract themes, animal characters, and settings from annotated fables."""
+    # --- Themes: use the 'intention' field directly ---
+    themes = list({f["intention"] for f in fables if f.get("intention") and f["intention"] != "implicite"})
+
+    # --- Animals: extract from titles ---
+    animal_counts: dict[str, int] = {}
+    for fable in fables:
+        # Extract from title
+        for match in _CHAR_PATTERN.finditer(fable.get("titre", "")):
+            char = match.group(1).strip()
+            # Normalize: "l'Aigle" -> "l'Aigle"
+            char = re.sub(r"['']", "'", char)
+            animal_counts[char] = animal_counts.get(char, 0) + 1
+
+    # Keep characters that appear at least once, sorted by frequency
+    animals = [char for char, _ in sorted(animal_counts.items(), key=lambda x: -x[1])]
+
+    # --- Settings: match patterns in text ---
+    settings_found: set[str] = set()
+    for fable in fables:
+        text = fable.get("texte", "")
+        for pattern, setting_label in _SETTING_INDICATORS:
+            if re.search(pattern, text, re.IGNORECASE):
+                settings_found.add(setting_label)
+
+    settings = list(settings_found) if len(settings_found) >= 5 else _FALLBACK_SETTINGS
+
+    return themes, animals, settings
 
 # ---------------------------------------------------------------------------
 # Prompts
@@ -186,17 +190,18 @@ registre classique, et une morale explicite en fin de fable."""
 # Generation logic
 # ---------------------------------------------------------------------------
 
-def generate_rewrite(client, model: str, fable: dict, temperature: float) -> dict | None:
+def generate_rewrite(client, model: str, fable: dict, temperature: float,
+                     animals: list[str], settings: list[str]) -> dict | None:
     """Generate a rewrite variation of an existing fable."""
     # Pick random characters different from the original
-    chars = random.sample(ANIMALS, 2)
-    setting = random.choice(SETTINGS)
+    chars = random.sample(animals, min(2, len(animals)))
+    setting = random.choice(settings)
 
     user_msg = REWRITE_USER.format(
         titre=fable["titre"],
         texte=fable["texte"],
         char1=chars[0],
-        char2=chars[1],
+        char2=chars[1] if len(chars) > 1 else chars[0],
         setting=setting,
     )
 
@@ -233,16 +238,17 @@ def generate_rewrite(client, model: str, fable: dict, temperature: float) -> dic
         return None
 
 
-def generate_synthetic(client, model: str, temperature: float) -> dict | None:
+def generate_synthetic(client, model: str, temperature: float,
+                       themes: list[str], animals: list[str], settings: list[str]) -> dict | None:
     """Generate a completely new synthetic fable."""
-    theme = random.choice(THEMES)
-    chars = random.sample(ANIMALS, 2)
-    setting = random.choice(SETTINGS)
+    theme = random.choice(themes)
+    chars = random.sample(animals, min(2, len(animals)))
+    setting = random.choice(settings)
 
     user_msg = SYNTHETIC_USER.format(
         theme=theme,
         char1=chars[0],
-        char2=chars[1],
+        char2=chars[1] if len(chars) > 1 else chars[0],
         setting=setting,
     )
 
@@ -303,39 +309,44 @@ def main():
                         help="Generation mode")
     parser.add_argument("--count", type=int, default=100,
                         help="Number of fables to generate (default: 100)")
+    parser.add_argument("--workers", type=int, default=1,
+                        help="Number of parallel workers (default: 1). Set higher for local vLLM (e.g., 16-32).")
     parser.add_argument("--api-key", default=os.environ.get("OPENAI_API_KEY"),
-                        help="API key (default: OPENAI_API_KEY env var)")
+                        help="API key (optional for local models)")
     parser.add_argument("--base-url", default=os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1"),
-                        help="API base URL")
+                        help="API base URL (default: https://api.openai.com/v1, or http://localhost:8000/v1 for local)")
     parser.add_argument("--model", default="gpt-4o-mini",
-                        help="Model to use (default: gpt-4o-mini)")
+                        help="Model to use (default: gpt-4o-mini). For local: deepseek-ai/DeepSeek-V4-Flash")
     parser.add_argument("--temperature", type=float, default=0.9,
                         help="Sampling temperature (default: 0.9)")
-    parser.add_argument("--delay", type=float, default=0.5,
-                        help="Delay between API calls in seconds (default: 0.5)")
     args = parser.parse_args()
 
-    if not args.api_key:
-        print("ERROR: No API key. Set OPENAI_API_KEY or use --api-key")
+    # API key is optional for local models
+    if "localhost" not in args.base_url and not args.api_key:
+        print("ERROR: No API key for remote API. Set OPENAI_API_KEY or use --api-key")
         return
 
-    # Load source fables for rewrites
+    # Load source fables (annotated)
     source_fables = []
     if INPUT_PATH.exists():
         with open(INPUT_PATH, "r", encoding="utf-8") as f:
             source_fables = [json.loads(l) for l in f if l.strip()]
     print(f"Source fables available: {len(source_fables)}")
 
-    if args.mode in ("rewrite", "all") and not source_fables:
-        print("ERROR: No source fables found. Run prepare_fables.py first.")
+    if not source_fables:
+        print(f"ERROR: No source fables found at {INPUT_PATH}. Run annotate_fables.py first.")
         return
+
+    # Extract themes, animals, settings dynamically from annotated fables
+    themes, animals, settings = extract_themes_animals_settings(source_fables)
+    print(f"Extracted: {len(themes)} themes, {len(animals)} characters, {len(settings)} settings")
 
     # Load already generated
     existing_titles = load_existing_generated(OUTPUT_PATH)
     print(f"Already generated: {len(existing_titles)}")
 
-    # Setup client
-    client = openai.OpenAI(api_key=args.api_key, base_url=args.base_url)
+    # Setup client (api_key is optional for local models)
+    client = openai.OpenAI(api_key=args.api_key or "not-needed", base_url=args.base_url)
 
     # Determine how many of each type to generate
     if args.mode == "rewrite":
@@ -357,51 +368,55 @@ def main():
         # Generate rewrites
         if n_rewrite > 0:
             print(f"\n{'='*60}")
-            print(f"Generating {n_rewrite} rewrite variations")
+            print(f"Generating {n_rewrite} rewrite variations (workers={args.workers})")
             print(f"{'='*60}")
 
-            for i in range(n_rewrite):
+            def _do_rewrite(_i):
                 fable = random.choice(source_fables)
-                result = generate_rewrite(client, args.model, fable, args.temperature)
+                return _i, fable, generate_rewrite(client, args.model, fable, args.temperature, animals, settings)
 
-                if result is None:
-                    errors += 1
-                    print(f"  ✗ [{i+1}/{n_rewrite}] Failed (source: {fable['titre']})")
-                elif result["titre"] in existing_titles:
-                    duplicates += 1
-                    print(f"  ○ [{i+1}/{n_rewrite}] Duplicate: {result['titre']}")
-                else:
-                    out_f.write(json.dumps(result, ensure_ascii=False) + "\n")
-                    out_f.flush()
-                    existing_titles.add(result["titre"])
-                    new_count += 1
-                    print(f"  ✓ [{i+1}/{n_rewrite}] {result['titre']} ({len(result['texte'])} chars)")
-
-                time.sleep(args.delay)
+            with ThreadPoolExecutor(max_workers=args.workers) as pool:
+                futures = {pool.submit(_do_rewrite, i): i for i in range(n_rewrite)}
+                for future in as_completed(futures):
+                    i, fable, result = future.result()
+                    if result is None:
+                        errors += 1
+                        print(f"  \u2717 [{new_count+errors+duplicates}/{n_rewrite}] Failed (source: {fable['titre']})")
+                    elif result["titre"] in existing_titles:
+                        duplicates += 1
+                        print(f"  \u25cb [{new_count+errors+duplicates}/{n_rewrite}] Duplicate: {result['titre']}")
+                    else:
+                        out_f.write(json.dumps(result, ensure_ascii=False) + "\n")
+                        out_f.flush()
+                        existing_titles.add(result["titre"])
+                        new_count += 1
+                        print(f"  \u2713 [{new_count+errors+duplicates}/{n_rewrite}] {result['titre']} ({len(result['texte'])} chars)")
 
         # Generate synthetic
         if n_synthetic > 0:
             print(f"\n{'='*60}")
-            print(f"Generating {n_synthetic} synthetic fables")
+            print(f"Generating {n_synthetic} synthetic fables (workers={args.workers})")
             print(f"{'='*60}")
 
-            for i in range(n_synthetic):
-                result = generate_synthetic(client, args.model, args.temperature)
+            def _do_synthetic(_i):
+                return _i, generate_synthetic(client, args.model, args.temperature, themes, animals, settings)
 
-                if result is None:
-                    errors += 1
-                    print(f"  ✗ [{i+1}/{n_synthetic}] Failed")
-                elif result["titre"] in existing_titles:
-                    duplicates += 1
-                    print(f"  ○ [{i+1}/{n_synthetic}] Duplicate: {result['titre']}")
-                else:
-                    out_f.write(json.dumps(result, ensure_ascii=False) + "\n")
-                    out_f.flush()
-                    existing_titles.add(result["titre"])
-                    new_count += 1
-                    print(f"  ✓ [{i+1}/{n_synthetic}] {result['titre']} ({len(result['texte'])} chars)")
-
-                time.sleep(args.delay)
+            with ThreadPoolExecutor(max_workers=args.workers) as pool:
+                futures = {pool.submit(_do_synthetic, i): i for i in range(n_synthetic)}
+                for future in as_completed(futures):
+                    i, result = future.result()
+                    if result is None:
+                        errors += 1
+                        print(f"  \u2717 [{new_count+errors+duplicates}/{n_synthetic}] Failed")
+                    elif result["titre"] in existing_titles:
+                        duplicates += 1
+                        print(f"  \u25cb [{new_count+errors+duplicates}/{n_synthetic}] Duplicate: {result['titre']}")
+                    else:
+                        out_f.write(json.dumps(result, ensure_ascii=False) + "\n")
+                        out_f.flush()
+                        existing_titles.add(result["titre"])
+                        new_count += 1
+                        print(f"  \u2713 [{new_count+errors+duplicates}/{n_synthetic}] {result['titre']} ({len(result['texte'])} chars)")
 
     print(f"\n{'='*60}")
     print(f"Done! {new_count} new fables, {duplicates} duplicates, {errors} errors")

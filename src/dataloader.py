@@ -72,7 +72,7 @@ class PretrainDataset(Dataset):
 class FableDataset(Dataset):
     """Dataset for fine-tuning on structured fables (Stage 3).
 
-    Expects a JSONL file with fields: titre, fable, morale, intention (optional).
+    Expects a JSONL file with fields: titre, texte, morale, intention (optional).
     """
 
     def __init__(
@@ -98,7 +98,7 @@ class FableDataset(Dataset):
     def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
         ex = self.examples[idx]
         titre = ex["titre"]
-        fable = ex["fable"]
+        texte = ex["texte"]
         morale = ex["morale"]
         intention = ex.get("intention")
 
@@ -107,7 +107,7 @@ class FableDataset(Dataset):
 
         tokens = self.tokenizer.encode_fable(
             titre=titre,
-            fable=fable,
+            fable=texte,
             morale=morale,
             intention=intention if use_intention else None,
         )

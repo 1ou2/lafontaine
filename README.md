@@ -144,20 +144,26 @@ Les fables sont téléchargées depuis Wikisource puis annotées par un LLM :
 | Le Bailly | ~70 | ✓ Téléchargées |
 | **Sous-total authentiques** | **~1280** | |
 
-Le corpus est ensuite augmenté par génération synthétique via LLM :
+Le corpus est ensuite augmenté par génération synthétique via LLM (DeepSeek-V4-Flash en local) :
 
-| Méthode | Fables (cible) | Description |
-|---------|---------------|-------------|
-| Réécritures | ~1500 | Même morale, personnages/cadre différents |
-| Synthétiques | ~1000 | Fables entièrement nouvelles sur thèmes variés |
-| **Total cible** | **~3500** | |
+| Méthode | Fables | Description |
+|---------|--------|-------------|
+| Réécritures | 1400 | Même morale, personnages/cadre différents |
+| Synthétiques | 800 | Fables entièrement nouvelles sur thèmes variés |
+| **Total généré** | **2169** | |
+| **Total corpus Stage 3** | **3456** | Authentiques + générées (train: 3284 / val: 172) |
 
-Le pipeline de préparation des données du Stage 3 est en trois étapes :
+Le pipeline de préparation des données du Stage 3 est en quatre étapes :
 
 1. **Téléchargement** (`src/prepare_fables.py`) — récupère le texte brut depuis Wikisource
-2. **Génération** (`src/generate_fables.py`) — génère réécritures et fables synthétiques via LLM
-3. **Annotation** (`src/annotate_fables.py`) — extrait la morale et génère une intention
-   thématique via un LLM (API OpenAI-compatible)
+2. **Annotation** (`src/annotate_fables.py`) — extrait la morale et génère une intention
+   thématique via un LLM (API OpenAI-compatible). ✓ Fait (1287 fables annotées via DeepSeek-V4-Flash local)
+3. **Génération** (`src/generate_fables.py`) — génère réécritures et fables synthétiques via LLM.
+   Les thèmes, personnages et cadres sont extraits dynamiquement depuis les fables annotées
+   (pas de listes statiques). Supporte l'exécution parallèle (`--workers`).
+   ✓ Fait (1400 réécritures + 800 synthétiques via DeepSeek-V4-Flash local, 4×H100)
+4. **Préparation** (`src/prepare_stage3.py`) — fusionne, normalise, mélange et découpe en
+   train/val (95%/5%). ✓ Fait (3284 train / 172 val)
 
 Format d'entraînement (JSONL) :
 ```json
@@ -242,35 +248,41 @@ python3 -u -m src.prepare_data \
     --val-ratio 0.02
 ```
 
-### 3. Augmenter le corpus (Stage 3)
-
-Génère des variations et des fables synthétiques via un LLM :
-
-```bash
-# Réécritures (même morale, personnages différents)
-python3 -u -m src.generate_fables \
-    --mode rewrite --count 1500 \
-    --api-key $OPENAI_API_KEY --model gpt-4o-mini
-
-# Fables entièrement synthétiques
-python3 -u -m src.generate_fables \
-    --mode synthetic --count 1000 \
-    --api-key $OPENAI_API_KEY --model gpt-4o-mini
-
-# Ou les deux d'un coup
-python3 -u -m src.generate_fables \
-    --mode all --count 2500 \
-    --api-key $OPENAI_API_KEY --model gpt-4o-mini
-```
-
-### 4. Annoter les fables (Stage 3)
+### 3. Annoter les fables (Stage 3)
 
 Ajoute la morale et l'intention à chaque fable via un LLM :
 
 ```bash
+# Avec un modèle local (DeepSeek-V4-Flash via vLLM)
+python3 -u -m src.annotate_fables \
+    --base-url http://localhost:8000/v1 \
+    --model deepseek-ai/DeepSeek-V4-Flash
+
+# Avec l'API OpenAI
 python3 -u -m src.annotate_fables \
     --api-key $OPENAI_API_KEY \
     --model gpt-4o-mini
+```
+
+### 4. Augmenter le corpus (Stage 3)
+
+Génère des variations et des fables synthétiques via un LLM.
+Les thèmes, personnages et cadres sont extraits dynamiquement depuis les fables annotées :
+
+```bash
+# Avec un modèle local (DeepSeek-V4-Flash, génération parallèle)
+python3 -u -m src.generate_fables \
+    --mode rewrite --count 1400 --workers 16 \
+    --base-url http://localhost:8000/v1 --model deepseek-ai/DeepSeek-V4-Flash
+
+python3 -u -m src.generate_fables \
+    --mode synthetic --count 800 --workers 16 \
+    --base-url http://localhost:8000/v1 --model deepseek-ai/DeepSeek-V4-Flash
+
+# Avec l'API OpenAI
+python3 -u -m src.generate_fables \
+    --mode all --count 2200 \
+    --api-key $OPENAI_API_KEY --model gpt-4o-mini
 ```
 
 ### 5. Lancer l'entraînement
@@ -347,7 +359,12 @@ Options de génération : `--temperature`, `--top-k`, `--top-p`, `--max-tokens`.
 ## Statut
 
 > 🚧 **Projet en cours de développement.**
-> Les stages 1 et 2 sont terminés. Le stage 3 (fine-tuning fables) est en préparation.
+> Les stages 1 et 2 sont terminés. Le stage 3 (fine-tuning fables) est en cours :
+> - ✓ Téléchargement des fables authentiques (1287 fables)
+> - ✓ Annotation via DeepSeek-V4-Flash local (morale + intention)
+> - ✓ Génération synthétique : 1400 réécritures + 800 synthétiques (DeepSeek-V4-Flash, 4×H100, parallélisé)
+> - ✓ Préparation train/val : 3284 train + 172 val
+> - ○ Fine-tuning à venir
 
 ---
 

@@ -8,10 +8,14 @@ Output format (one JSON per line):
     {"auteur": "...", "titre": "...", "livre": "...", "texte": "...", "morale": "...", "intention": "..."}
 
 Usage:
-    python -u -m src.annotate_fables [--api-key KEY] [--model MODEL] [--base-url URL]
+    # For local model (e.g., DeepSeek via ollama or vLLM):
+    python -u -m src.annotate_fables --base-url http://localhost:8000/v1 --model deepseek-ai/DeepSeek-V4-Flash
+    
+    # For OpenAI API:
+    python -u -m src.annotate_fables --api-key YOUR_KEY --model gpt-4o-mini
 
 Environment variables:
-    OPENAI_API_KEY — API key (can also use --api-key)
+    OPENAI_API_KEY — API key (optional, required only for remote APIs like OpenAI)
     OPENAI_BASE_URL — Base URL for the API (default: https://api.openai.com/v1)
 """
 
@@ -37,7 +41,7 @@ Pour chaque fable qu'on te présente, tu dois extraire :
    Ce sont souvent les derniers vers, ou parfois les premiers (morale annoncée).
    Copie-les exactement tels qu'ils apparaissent dans le texte.
    Si la morale n'est pas explicite dans le texte, écris "implicite".
-2. L'INTENTION : un résumé thématique en une courte phrase (5-10 mots) qui décrit
+2. L'INTENTION : un résumé thématique en français et en une courte phrase (5-10 mots) qui décrit
    le sujet ou la leçon de la fable. Par exemple : "la flatterie et la vanité",
    "la persévérance triomphe de la vitesse", "l'ingratitude des puissants".
 
@@ -100,17 +104,18 @@ def main():
 
     parser = argparse.ArgumentParser(description="Annotate fables with morale and intention via LLM")
     parser.add_argument("--api-key", default=os.environ.get("OPENAI_API_KEY"),
-                        help="API key (default: OPENAI_API_KEY env var)")
+                        help="API key (optional, required only for remote APIs)")
     parser.add_argument("--base-url", default=os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1"),
-                        help="API base URL (default: OPENAI_BASE_URL or https://api.openai.com/v1)")
+                        help="API base URL (default: https://api.openai.com/v1 for OpenAI, or http://localhost:8000/v1 for local models)")
     parser.add_argument("--model", default="gpt-4o-mini",
-                        help="Model to use (default: gpt-4o-mini)")
+                        help="Model to use (default: gpt-4o-mini). For local DeepSeek: deepseek-ai/DeepSeek-V4-Flash")
     parser.add_argument("--delay", type=float, default=0.5,
                         help="Delay between API calls in seconds (default: 0.5)")
     args = parser.parse_args()
 
-    if not args.api_key:
-        print("ERROR: No API key. Set OPENAI_API_KEY or use --api-key")
+    # API key is optional for local models
+    if "localhost" not in args.base_url and not args.api_key:
+        print("ERROR: No API key for remote API. Set OPENAI_API_KEY or use --api-key")
         return
 
     # Load input fables
@@ -127,8 +132,8 @@ def main():
     already_done = load_already_annotated(OUTPUT_PATH)
     print(f"Already annotated: {len(already_done)}")
 
-    # Setup client
-    client = openai.OpenAI(api_key=args.api_key, base_url=args.base_url)
+    # Setup client (api_key is optional for local models)
+    client = openai.OpenAI(api_key=args.api_key or "not-needed", base_url=args.base_url)
 
     # Annotate
     new_count = 0
